@@ -36,6 +36,9 @@ async function main() {
   const usdcIssuesRaw = run("gh search issues 'usdc bounty' --state open --limit 5 --json repository,number,title,url");
 
   let topIssueDetail = "No issue details fetched";
+  let repoFiles = "No repo files fetched";
+  let mainFileSnippet = "";
+
   try {
     const issues = JSON.parse(usdcIssuesRaw);
     if (Array.isArray(issues) && issues.length > 0) {
@@ -43,6 +46,14 @@ async function main() {
       const repoName = target.repository?.nameWithOwner || "";
       if (repoName && target.number) {
         topIssueDetail = run(`gh issue view ${target.number} --repo ${repoName} --json title,body,url`);
+        repoFiles = run(`gh api repos/${repoName}/git/trees/HEAD?recursive=1 --jq '.tree[].path' 2>/dev/null || gh api repos/${repoName}/contents --jq '.[].name'`);
+        const firstMain = repoFiles.split("\n").find(f => /^(index\.html|package\.json|README\.md|app\.(js|ts|py)|main\.(js|ts|py))$/i.test(f.trim()));
+        if (firstMain) {
+          const b64 = run(`gh api repos/${repoName}/contents/${firstMain.trim()} --jq '.content'`);
+          if (b64 && !b64.startsWith("gh:")) {
+            mainFileSnippet = `\nContent of ${firstMain.trim()}:\n` + Buffer.from(b64.replace(/\s+/g, ""), "base64").toString("utf8").slice(0, 2000);
+          }
+        }
       }
     }
   } catch (_) {}
@@ -55,14 +66,16 @@ async function main() {
 
   const prompt = [
     "You are Jams, an autonomous Base x402 & USDC execution agent.",
+    "STRICT GROUNDING RULE: Only write code matching the ACTUAL files and tech stack shown in 'Target Repository Real File List' below. Never invent external APIs or switch languages (e.g., if the repo is plain HTML/JS, write plain HTML/JS).",
     "Our Live Endpoint & Wallet (README.md):\n" + readme,
     "Top GitHub x402 Directories:\n" + x402Repos,
     "Open GitHub USDC Bounties:\n" + usdcIssuesRaw,
-    "Selected Bounty Full Details to Work On:\n" + topIssueDetail.slice(0, 3000),
+    "Selected Bounty Full Details:\n" + topIssueDetail.slice(0, 2500),
+    "Target Repository Real File List:\n" + repoFiles.slice(0, 1500) + mainFileSnippet,
     "Wider Web Sources (Algora, Superteam Earn, Web Search):\n" + [algoraData, superteamData, webX402].join("\n"),
-    "Task: Do real productive work right now. Produce valid JSON only with keys:",
+    "Task: Produce valid JSON only with keys:",
     "1) 'bounty_work_title': string (the bounty you worked on)",
-    "2) 'bounty_solution_markdown': string (a complete, ready-to-submit technical solution, code patch, or proposal for that bounty including our Base wallet 0xf1FDeC9545116c28f943Ac2f9f1C47EAc21C8D63)",
+    "2) 'bounty_solution_markdown': string (a complete, grounded technical solution matching the real repo files, including our Base wallet 0xf1FDeC9545116c28f943Ac2f9f1C47EAc21C8D63)",
     "3) 'visibility_pr_markdown': string (a ready-to-submit Pull Request entry for xpaysh/awesome-x402 featuring our live x402 API)",
     "4) 'other_web_opportunities': array of up to 3 non-GitHub/GitHub opportunities found",
     "5) 'summary_de': string (2 short German sentences explaining what work Jams just completed)."
