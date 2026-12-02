@@ -73,7 +73,7 @@ async function main() {
     if (!draft) break;
     logStep("[4/5] [REVIEWER] Gemini prueft Loesung streng...");
     await sleep(4000);
-    const revRaw = await askGemini(`Strict Senior Code Reviewer. Reply on line 1 with ONLY 'APPROVED' or 'REJECTED', and on line 2 a short explanation. Approve ONLY if the solution accurately solves the issue AND strictly matches RepoFiles without fake APIs, wrong languages, or spam.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\nSolution:\n${draft}`);
+    const revRaw = await askGemini(`Strict Senior Code Reviewer. Reply on line 1 with ONLY 'APPROVED' or 'REJECTED', and on line 2 a short explanation. Approve ONLY if the solution accurately solves the issue AND matches RepoFiles (creating new files is allowed ONLY if explicitly requested in the Issue) without fake APIs, wrong languages, or spam.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\nSolution:\n${draft}`);
     const lines = revRaw.split("\n").map(s => s.trim()).filter(Boolean);
     const verdict = (lines[0] || "").toUpperCase();
     feedback = lines.slice(1).join(" ") || verdict;
