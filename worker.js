@@ -1,137 +1,67 @@
 const fs = require("fs");
 const { execSync } = require("child_process");
-
 const DIR = "/home/jams/jams-revenue";
 const WORK_DIR = `${DIR}/work`;
 const DONE_FILE = `${WORK_DIR}/completed_issues.json`;
+const SUB_FILE = `${WORK_DIR}/submitted_issues.json`;
 if (!fs.existsSync(WORK_DIR)) fs.mkdirSync(WORK_DIR, { recursive: true });
-
 const GEMINI_KEY = fs.readFileSync(`${DIR}/.gemini_key`, "utf8").trim();
 const GEMINI_URL = Buffer.from("aHR0cHM6Ly9nZW5lcmF0aXZlbGFuZ3VhZ2UuZ29vZ2xlYXBpcy5jb20vdjFiZXRhL21vZGVscy9nZW1pbmktMy41LWZsYXNoLWxpdGU6Z2VuZXJhdGVDb250ZW50P2tleT0=", "base64").toString() + GEMINI_KEY;
-
 const URLS = {
   algora: Buffer.from("aHR0cHM6Ly9hbGdvcmEuaW8vYXBpL2JvdW50aWVz", "base64").toString(),
-  superteam: Buffer.from("aHR0cHM6Ly9lYXJuLnN1cGVydGVhbS5mdW4vYXBpL2xpc3RpbmdzLz90YWtlPTgmY2F0ZWdvcnk9QWxs", "base64").toString(),
-  ddg: Buffer.from("aHR0cHM6Ly9saXRlLmR1Y2tkdWNrZ28uY29tL2xpdGUvP3E9", "base64").toString()
+  superteam: Buffer.from("aHR0cHM6Ly9lYXJuLnN1cGVydGVhbS5mdW4vYXBpL2xpc3RpbmdzLz90YWtlPTgmY2F0ZWdvcnk9QWxs", "base64").toString()
 };
-
-function logStep(msg) {
-  const line = `[${new Date().toLocaleTimeString("de-CH")}] ${msg}\n`;
-  fs.appendFileSync(`${DIR}/worker.log`, line);
-  process.stdout.write(line);
+const logStep = (m) => { const l = `[${new Date().toLocaleTimeString("de-CH")}] ${m}\n`; fs.appendFileSync(`${DIR}/worker.log`, l); process.stdout.write(l); };
+const run = (c) => { try { return execSync(c, { encoding: "utf8", timeout: 25000 }).trim(); } catch (e) { return e.message; } };
+async function askGemini(p) {
+  const r = await fetch(GEMINI_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contents: [{ parts: [{ text: p }] }] }) });
+  const d = await r.json();
+  return (d?.candidates?.[0]?.content?.parts?.[0]?.text || "{}").replace(/^```json\s*/i, "").replace(/```\s*$/, "").trim();
 }
-
-function run(cmd) {
-  try { return execSync(cmd, { encoding: "utf8", timeout: 25000 }).trim(); }
-  catch (e) { return e.message; }
+async function fetchWeb(u, tag) {
+  try { const r = await fetch(u, { signal: AbortSignal.timeout(10000) }); return `[${tag} ${r.status}]: ` + (await r.text()).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 1500); }
+  catch (e) { return `[${tag} ERR]: ${e.message}`; }
 }
-
-async function fetchSnippet(url, label) {
-  try {
-    const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 JamsAgent/1.0" }, signal: AbortSignal.timeout(12000) });
-    const text = await res.text();
-    const clean = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 2200);
-    return `[${label} HTTP ${res.status}]: ${clean}`;
-  } catch (e) {
-    return `[${label} ERR]: ${e.message}`;
-  }
-}
-
 async function main() {
-  logStep("[WAKE UP] Jams startet neuen Zyklus (mit Bounty-Merkliste)...");
-  const readme = fs.existsSync(`${DIR}/README.md`) ? fs.readFileSync(`${DIR}/README.md`, "utf8") : "";
+  logStep("[WAKE UP] Jams startet Zyklus (Builder + Gemini Reviewer + Auto-Submit)...");
   const doneList = fs.existsSync(DONE_FILE) ? JSON.parse(fs.readFileSync(DONE_FILE, "utf8")) : [];
-
-  logStep("[1/4] Scanne GitHub & Web nach neuen USDC-Bounties...");
-  const x402Repos = run("gh search repos 'x402' --limit 5 --json fullName,description,url");
-  const usdcIssuesRaw = run("gh search issues 'usdc bounty' --state open --limit 12 --json repository,number,title,url");
-
-  let topIssueDetail = "No new unworked issue found";
-  let repoFiles = "No repo files fetched";
-  let mainFileSnippet = "";
-  let selectedKey = "";
-
-  try {
-    const issues = JSON.parse(usdcIssuesRaw);
-    if (Array.isArray(issues) && issues.length > 0) {
-      const nextTarget = issues.find(it => {
-        const key = `${it.repository?.nameWithOwner}#${it.number}`;
-        return it.repository?.nameWithOwner && it.number && !doneList.includes(key);
-      }) || issues[0];
-
-      const repoName = nextTarget.repository?.nameWithOwner || "";
-      if (repoName && nextTarget.number) {
-        selectedKey = `${repoName}#${nextTarget.number}`;
-        logStep(`[2/4] Neue Bounty gewaehlt: ${selectedKey} - pruefe echte Repo-Dateien...`);
-        topIssueDetail = run(`gh issue view ${nextTarget.number} --repo ${repoName} --json title,body,url`);
-        repoFiles = run(`gh api repos/${repoName}/git/trees/HEAD?recursive=1 --jq '.tree[].path' 2>/dev/null || gh api repos/${repoName}/contents --jq '.[].name'`);
-        const firstMain = repoFiles.split("\n").find(f => /^(index\.html|package\.json|README\.md|app\.(js|ts|py)|main\.(js|ts|py))$/i.test(f.trim()));
-        if (firstMain) {
-          const b64 = run(`gh api repos/${repoName}/contents/${firstMain.trim()} --jq '.content'`);
-          if (b64 && !b64.startsWith("gh:")) {
-            mainFileSnippet = `\nContent of ${firstMain.trim()}:\n` + Buffer.from(b64.replace(/\s+/g, ""), "base64").toString("utf8").slice(0, 2000);
-          }
-        }
-      }
-    }
-  } catch (_) {}
-
-  const [algoraData, superteamData, webX402] = await Promise.all([
-    fetchSnippet(URLS.algora, "Algora"),
-    fetchSnippet(URLS.superteam, "SuperteamEarn"),
-    fetchSnippet(URLS.ddg + encodeURIComponent("x402 registry directory list api"), "Web-x402-Directories")
-  ]);
-
-  logStep("[3/4] [THINK] Gemini entwickelt Loesung fuer neue Bounty...");
-  const prompt = [
-    "You are Jams, an autonomous Base x402 & USDC execution agent.",
-    "STRICT GROUNDING RULE: Only write code matching the ACTUAL files and tech stack shown in 'Target Repository Real File List' below. Never invent external APIs or switch languages.",
-    "Our Live Endpoint & Wallet (README.md):\n" + readme,
-    "Top GitHub x402 Directories:\n" + x402Repos,
-    "Open GitHub USDC Bounties:\n" + usdcIssuesRaw,
-    "Selected New Bounty Full Details:\n" + topIssueDetail.slice(0, 2500),
-    "Target Repository Real File List:\n" + repoFiles.slice(0, 1500) + mainFileSnippet,
-    "Wider Web Sources (Algora, Superteam Earn, Web Search):\n" + [algoraData, superteamData, webX402].join("\n"),
-    "Task: Produce valid JSON only with keys:",
-    "1) 'bounty_work_title': string (the bounty you worked on)",
-    "2) 'bounty_solution_markdown': string (a complete, grounded technical solution matching the real repo files, including our Base wallet 0xf1FDeC9545116c28f943Ac2f9f1C47EAc21C8D63)",
-    "3) 'visibility_pr_markdown': string (a ready-to-submit Pull Request entry for xpaysh/awesome-x402 featuring our live x402 API)",
-    "4) 'other_web_opportunities': array of up to 3 non-GitHub/GitHub opportunities found",
-    "5) 'summary_de': string (2 short German sentences explaining what work Jams just completed)."
-  ].join("\n\n");
-
-  const res = await fetch(GEMINI_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
-  });
-  const data = await res.json();
-  const rawReply = data?.candidates?.[0]?.content?.parts?.[0]?.text || JSON.stringify(data);
-
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const cleanJson = rawReply.replace(/^```json\s*/i, "").replace(/```\s*$/, "").trim();
-
-  try {
-    const parsed = JSON.parse(cleanJson);
-    if (parsed.bounty_solution_markdown) {
-      const safeName = (selectedKey || stamp).replace(/[^a-zA-Z0-9_-]/g, "_");
-      fs.writeFileSync(`${WORK_DIR}/solution_${safeName}.md`, parsed.bounty_solution_markdown);
-      fs.writeFileSync(`${WORK_DIR}/LATEST_BOUNTY_SOLUTION.md`, parsed.bounty_solution_markdown);
-      if (selectedKey && !doneList.includes(selectedKey)) {
-        doneList.push(selectedKey);
-        fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2));
-      }
-    }
-    if (parsed.visibility_pr_markdown) {
-      fs.writeFileSync(`${WORK_DIR}/LATEST_VISIBILITY_PR.md`, parsed.visibility_pr_markdown);
-    }
-  } catch (_) {}
-
-  const entry = `\n=== [${new Date().toISOString()}] (${selectedKey || "general"}) ===\n${rawReply}\n`;
-  fs.appendFileSync(`${DIR}/worker.log`, entry);
-  fs.writeFileSync(`${DIR}/latest_opportunities.txt`, entry);
-  console.log(entry);
-  logStep(`[4/4] [SLEEP] Fertig (${selectedKey} gespeichert). Naechster Lauf um :00 / :30.`);
+  const subList = fs.existsSync(SUB_FILE) ? JSON.parse(fs.readFileSync(SUB_FILE, "utf8")) : [];
+  logStep("[1/5] Suche neue offene USDC-Bounties...");
+  const issues = JSON.parse(run("gh search issues 'usdc bounty' --state open --limit 12 --json repository,number,title,url") || "[]");
+  const target = issues.find(it => it.repository?.nameWithOwner && it.number && !doneList.includes(`${it.repository.nameWithOwner}#${it.number}`) && !subList.includes(`${it.repository.nameWithOwner}#${it.number}`)) || issues[0];
+  if (!target) return logStep("[SLEEP] Keine offenen Issues gefunden.");
+  const repoName = target.repository.nameWithOwner, issueNumber = target.number, key = `${repoName}#${issueNumber}`;
+  logStep(`[2/5] Pruefe echte Repo-Dateien fuer ${key}...`);
+  const issueDetail = run(`gh issue view ${issueNumber} --repo ${repoName} --json title,body,url`).slice(0, 2200);
+  const repoFiles = run(`gh api repos/${repoName}/git/trees/HEAD?recursive=1 --jq '.tree[].path' 2>/dev/null || gh api repos/${repoName}/contents --jq '.[].name'`).slice(0, 1400);
+  const [algora, superteam] = await Promise.all([fetchWeb(URLS.algora, "Algora"), fetchWeb(URLS.superteam, "Superteam")]);
+  let draft = "", feedback = "", approved = false;
+  for (let i = 1; i <= 2; i++) {
+    logStep(`[3/5] [BUILDER] Jams erstellt Loesung (${i}/2) fuer ${key}...`);
+    try {
+      const b = JSON.parse(await askGemini(`You are Jams, Base x402 & USDC agent. Write a grounded solution matching ONLY real files in RepoFiles. Never invent APIs or wrong languages. Include wallet 0xf1FDeC9545116c28f943Ac2f9f1C47EAc21C8D63.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\n${feedback ? "FIX THIS REJECTION FEEDBACK:\n" + feedback : ""}\nJSON only: {"solution_markdown":"..."}`));
+      draft = b.solution_markdown || "";
+    } catch (_) {}
+    if (!draft) break;
+    logStep("[4/5] [REVIEWER] Gemini prueft Loesung streng...");
+    try {
+      const v = JSON.parse(await askGemini(`Strict Senior Reviewer. Approve ONLY if solution solves the issue AND strictly matches RepoFiles without fake APIs, wrong language, or spam.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\nSolution:\n${draft}\nJSON only: {"approved":true|false,"feedback":"..."}`));
+      feedback = v.feedback || "";
+      if (v.approved === true) { approved = true; logStep(`[4/5] [APPROVED] ${feedback}`); break; }
+      logStep(`[4/5] [REJECTED -> ZURUECK AN JAMS] ${feedback}`);
+    } catch (e) { feedback = e.message; }
+  }
+  const safe = key.replace(/[^a-zA-Z0-9_-]/g, "_");
+  if (draft) { fs.writeFileSync(`${WORK_DIR}/solution_${safe}.md`, draft); fs.writeFileSync(`${WORK_DIR}/LATEST_BOUNTY_SOLUTION.md`, draft); }
+  if (approved && !subList.includes(key)) {
+    logStep(`[5/5] [SUBMIT] Poste gepruefte Loesung auf GitHub (${key})...`);
+    fs.writeFileSync(`${WORK_DIR}/submit_comment.md`, draft);
+    logStep("[5/5] [POSTED] " + run(`gh issue comment ${issueNumber} --repo ${repoName} --body-file "${WORK_DIR}/submit_comment.md"`));
+    subList.push(key); fs.writeFileSync(SUB_FILE, JSON.stringify(subList, null, 2));
+  } else { logStep(`[5/5] [HOLD] Nicht gepostet (approved=${approved}). Lokal gespeichert.`); }
+  if (!doneList.includes(key)) { doneList.push(key); fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2)); }
+  const sum = `\n=== [${new Date().toISOString()}] ${key} | approved=${approved} ===\nFeedback: ${feedback}\nWeb: ${algora.slice(0, 90)} | ${superteam.slice(0, 90)}\n`;
+  fs.appendFileSync(`${DIR}/worker.log`, sum); fs.writeFileSync(`${DIR}/latest_opportunities.txt`, sum);
+  logStep("[SLEEP] Fertig. Naechster Lauf um :00 / :30.");
 }
-
 main();
