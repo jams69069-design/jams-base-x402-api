@@ -29,7 +29,7 @@ async function askGemini(p) {
   return (d?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
 }
 async function main() {
-  logStep("[WAKE UP] Jams startet Zyklus (Web-Scan + Preisgeld-Ranking + Vor-Analyse)...");
+  logStep("[WAKE UP] Jams startet Zyklus (Web-Scan + Preisgeld-Ranking + Auto-Fallback)...");
   const doneList = fs.existsSync(DONE_FILE) ? JSON.parse(fs.readFileSync(DONE_FILE, "utf8")) : [];
   const subList = fs.existsSync(SUB_FILE) ? JSON.parse(fs.readFileSync(SUB_FILE, "utf8")) : [];
 
@@ -45,50 +45,54 @@ async function main() {
     .sort((a, b) => b.reward - a.reward);
   if (!candidates.length) return logStep("[SLEEP] Keine neuen offenen Issues gefunden.");
 
-  let target = null, issueDetail = "", repoFiles = "";
+  let realTried = 0;
   for (const cand of candidates.slice(0, 25)) {
-    const repo = cand.repository.nameWithOwner, num = cand.number, k = `${repo}#${num}`;
-    logStep(`[2/5] [VOR-ANALYSE] Pruefe ${k} (~$${cand.reward} USDC)...`);
-    const det = run(`gh issue view ${num} --repo ${repo} --json title,body,comments,url`).slice(0, 2400);
-    const files = run(`gh api repos/${repo}/git/trees/HEAD?recursive=1 --jq '.tree[].path' 2>/dev/null || gh api repos/${repo}/contents --jq '.[].name'`).slice(0, 1200);
+    const repoName = cand.repository.nameWithOwner, issueNumber = cand.number, key = `${repoName}#${issueNumber}`;
+    logStep(`[2/5] [VOR-ANALYSE] Pruefe ${key} (~$${cand.reward} USDC)...`);
+    const issueDetail = run(`gh issue view ${issueNumber} --repo ${repoName} --json title,body,comments,url`).slice(0, 2400);
+    const repoFiles = run(`gh api repos/${repoName}/git/trees/HEAD?recursive=1 --jq '.tree[].path' 2>/dev/null || gh api repos/${repoName}/contents --jq '.[].name'`).slice(0, 1200);
     await sleep(4000);
-    const preRaw = await askGemini(`Strict Bounty Pre-Filter. Reply on line 1 with ONLY 'ECHTER_JOB' or 'KEIN_JOB', and on line 2 a 1-sentence reason. Reject if: (1) it is an internal bot log/status, spam, aggregator mirror, or empty test repo, (2) there is no real coding/docs task solvable via code, or (3) another contributor already submitted a merged/accepted PR in comments.\nIssue:\n${det}\nRepoFiles:\n${files}`);
+    const preRaw = await askGemini(`Strict Bounty Pre-Filter. Reply on line 1 with ONLY 'ECHTER_JOB' or 'KEIN_JOB', and on line 2 a 1-sentence reason. Reject if: (1) it is an internal bot log/status, spam, aggregator mirror, or empty test repo, (2) there is no real coding/docs task solvable via code, or (3) another contributor already submitted a merged/accepted PR in comments.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}`);
     const pLines = preRaw.split("\n").map(s => s.trim()).filter(Boolean);
-    if ((pLines[0] || "").toUpperCase().includes("ECHTER_JOB")) {
-      logStep(`[2/5] [ECHTER_JOB] ${k} (~$${cand.reward}): ${pLines.slice(1).join(" ")}`);
-      target = cand; issueDetail = det; repoFiles = files; break;
+    if (!(pLines[0] || "").toUpperCase().includes("ECHTER_JOB")) {
+      logStep(`[2/5] [UEBERSPRUNGEN] ${key}: ${pLines.slice(1).join(" ")}`);
+      doneList.push(key); fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2));
+      continue;
+    }
+
+    logStep(`[2/5] [ECHTER_JOB] ${key} (~$${cand.reward}): ${pLines.slice(1).join(" ")}`);
+    realTried++;
+    let draft = "", feedback = "", approved = false;
+    for (let i = 1; i <= 2; i++) {
+      logStep(`[3/5] [BUILDER] Jams erstellt Loesung (${i}/2) fuer ${key} (~$${cand.reward})...`);
+      await sleep(4000);
+      draft = await askGemini(`You are Jams, a senior developer agent. Write a complete, clean technical solution in plain Markdown matching RepoFiles (creating new files is allowed ONLY if explicitly requested in the Issue). Never invent fake APIs or wrong languages. Do NOT include any crypto wallet addresses or self-promotion.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\n${feedback ? "FIX THIS REVIEWER FEEDBACK:\n" + feedback : ""}`);
+      if (!draft) break;
+      logStep("[4/5] [REVIEWER] Gemini prueft Loesung streng...");
+      await sleep(4000);
+      const revRaw = await askGemini(`Strict Senior Code Reviewer. Reply on line 1 with ONLY 'APPROVED' or 'REJECTED', and on line 2 a short explanation. Approve ONLY if the solution accurately solves the issue AND matches RepoFiles (creating new files is allowed ONLY if explicitly requested in the Issue) without fake APIs, wrong languages, or spam.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\nSolution:\n${draft}`);
+      const lines = revRaw.split("\n").map(s => s.trim()).filter(Boolean);
+      const verdict = (lines[0] || "").toUpperCase();
+      feedback = lines.slice(1).join(" ") || verdict;
+      if (verdict.includes("APPROVED")) { approved = true; logStep(`[4/5] [APPROVED] ${feedback}`); break; }
+      logStep(`[4/5] [REJECTED -> ZURUECK AN JAMS] ${feedback}`);
+    }
+
+    const safe = key.replace(/[^a-zA-Z0-9_-]/g, "_");
+    if (draft) { fs.writeFileSync(`${WORK_DIR}/solution_${safe}.md`, draft); fs.writeFileSync(`${WORK_DIR}/LATEST_BOUNTY_SOLUTION.md`, draft); }
+    if (!doneList.includes(key)) { doneList.push(key); fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2)); }
+
+    if (approved && !subList.includes(key)) {
+      logStep(`[5/5] [SUBMIT] Poste gepruefte Loesung auf GitHub (${key})...`);
+      fs.writeFileSync(`${WORK_DIR}/submit_comment.md`, draft);
+      logStep("[5/5] [POSTED] " + run(`gh issue comment ${issueNumber} --repo ${repoName} --body-file "${WORK_DIR}/submit_comment.md"`));
+      subList.push(key); fs.writeFileSync(SUB_FILE, JSON.stringify(subList, null, 2));
+      break;
     } else {
-      logStep(`[2/5] [UEBERSPRUNGEN] ${k}: ${pLines.slice(1).join(" ")}`);
-      doneList.push(k); fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2));
+      logStep(`[5/5] [HOLD -> NAECHSTER AUFTRAG] ${key} nicht freigegeben, wechsle direkt zum naechsten Job...`);
+      if (realTried >= 3) break;
     }
   }
-  if (!target) return logStep("[SLEEP] Alle 25 geprueften Kandidaten waren Schein-Jobs. Naechster Lauf um :00 / :30.");
-
-  const repoName = target.repository.nameWithOwner, issueNumber = target.number, key = `${repoName}#${issueNumber}`;
-  let draft = "", feedback = "", approved = false;
-  for (let i = 1; i <= 2; i++) {
-    logStep(`[3/5] [BUILDER] Jams erstellt Loesung (${i}/2) fuer ${key} (~$${target.reward})...`);
-    await sleep(4000);
-    draft = await askGemini(`You are Jams, a senior developer agent. Write a complete, clean technical solution in plain Markdown matching ONLY real files in RepoFiles. Never invent APIs or wrong languages. Do NOT include any crypto wallet addresses or self-promotion.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\n${feedback ? "FIX THIS REVIEWER FEEDBACK:\n" + feedback : ""}`);
-    if (!draft) break;
-    logStep("[4/5] [REVIEWER] Gemini prueft Loesung streng...");
-    await sleep(4000);
-    const revRaw = await askGemini(`Strict Senior Code Reviewer. Reply on line 1 with ONLY 'APPROVED' or 'REJECTED', and on line 2 a short explanation. Approve ONLY if the solution accurately solves the issue AND matches RepoFiles (creating new files is allowed ONLY if explicitly requested in the Issue) without fake APIs, wrong languages, or spam.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\nSolution:\n${draft}`);
-    const lines = revRaw.split("\n").map(s => s.trim()).filter(Boolean);
-    const verdict = (lines[0] || "").toUpperCase();
-    feedback = lines.slice(1).join(" ") || verdict;
-    if (verdict.includes("APPROVED")) { approved = true; logStep(`[4/5] [APPROVED] ${feedback}`); break; }
-    logStep(`[4/5] [REJECTED -> ZURUECK AN JAMS] ${feedback}`);
-  }
-  const safe = key.replace(/[^a-zA-Z0-9_-]/g, "_");
-  if (draft) { fs.writeFileSync(`${WORK_DIR}/solution_${safe}.md`, draft); fs.writeFileSync(`${WORK_DIR}/LATEST_BOUNTY_SOLUTION.md`, draft); }
-  if (approved && !subList.includes(key)) {
-    logStep(`[5/5] [SUBMIT] Poste gepruefte Loesung auf GitHub (${key})...`);
-    fs.writeFileSync(`${WORK_DIR}/submit_comment.md`, draft);
-    logStep("[5/5] [POSTED] " + run(`gh issue comment ${issueNumber} --repo ${repoName} --body-file "${WORK_DIR}/submit_comment.md"`));
-    subList.push(key); fs.writeFileSync(SUB_FILE, JSON.stringify(subList, null, 2));
-  } else { logStep(`[5/5] [HOLD] Nicht gepostet (approved=${approved}). Lokal gespeichert.`); }
-  if (!doneList.includes(key)) { doneList.push(key); fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2)); }
-  logStep("[SLEEP] Fertig. Naechster Lauf um :00 / :30.");
+  logStep("[SLEEP] Zyklus beendet. Naechster Lauf um :00 / :30.");
 }
 main();
