@@ -2,12 +2,15 @@ const fs = require("fs");
 const { execSync } = require("child_process");
 
 const DIR = "/home/jams/jams-revenue";
+const WORK_DIR = `${DIR}/work`;
+if (!fs.existsSync(WORK_DIR)) fs.mkdirSync(WORK_DIR, { recursive: true });
+
 const GEMINI_KEY = fs.readFileSync(`${DIR}/.gemini_key`, "utf8").trim();
 const GEMINI_URL = Buffer.from("aHR0cHM6Ly9nZW5lcmF0aXZlbGFuZ3VhZ2UuZ29vZ2xlYXBpcy5jb20vdjFiZXRhL21vZGVscy9nZW1pbmktMy41LWZsYXNoLWxpdGU6Z2VuZXJhdGVDb250ZW50P2tleT0=", "base64").toString() + GEMINI_KEY;
 
 const URLS = {
   algora: Buffer.from("aHR0cHM6Ly9hbGdvcmEuaW8vYXBpL2JvdW50aWVz", "base64").toString(),
-  superteam: Buffer.from("aHR0cHM6Ly9lYXJuLnN1cGVydGVhbS5mdW4vYXBpL2xpc3RpbmdzLz90YWtlPTgmY2F0ZWdvcnk9YWxs", "base64").toString(),
+  superteam: Buffer.from("aHR0cHM6Ly9lYXJuLnN1cGVydGVhbS5mdW4vYXBpL2xpc3RpbmdzLz90YWtlPTgmY2F0ZWdvcnk9QWxs", "base64").toString(),
   ddg: Buffer.from("aHR0cHM6Ly9saXRlLmR1Y2tkdWNrZ28uY29tL2xpdGUvP3E9", "base64").toString()
 };
 
@@ -29,23 +32,40 @@ async function fetchSnippet(url, label) {
 
 async function main() {
   const readme = fs.existsSync(`${DIR}/README.md`) ? fs.readFileSync(`${DIR}/README.md`, "utf8") : "";
-  const x402Repos = run("gh search repos 'x402' --limit 6 --json fullName,description,url");
-  const usdcIssues = run("gh search issues 'usdc bounty' --state open --limit 6 --json repository,title,url");
+  const x402Repos = run("gh search repos 'x402' --limit 5 --json fullName,description,url");
+  const usdcIssuesRaw = run("gh search issues 'usdc bounty' --state open --limit 5 --json repository,number,title,url");
 
-  const [algoraData, superteamData, webX402, webBounties] = await Promise.all([
+  let topIssueDetail = "No issue details fetched";
+  try {
+    const issues = JSON.parse(usdcIssuesRaw);
+    if (Array.isArray(issues) && issues.length > 0) {
+      const target = issues[0];
+      const repoName = target.repository?.nameWithOwner || "";
+      if (repoName && target.number) {
+        topIssueDetail = run(`gh issue view ${target.number} --repo ${repoName} --json title,body,url`);
+      }
+    }
+  } catch (_) {}
+
+  const [algoraData, superteamData, webX402] = await Promise.all([
     fetchSnippet(URLS.algora, "Algora"),
     fetchSnippet(URLS.superteam, "SuperteamEarn"),
-    fetchSnippet(URLS.ddg + encodeURIComponent("x402 registry directory list api"), "Web-x402-Directories"),
-    fetchSnippet(URLS.ddg + encodeURIComponent("usdc bounty ai agent web3 task open"), "Web-USDC-Bounties")
+    fetchSnippet(URLS.ddg + encodeURIComponent("x402 registry directory list api"), "Web-x402-Directories")
   ]);
 
   const prompt = [
-    "You are Jams, an autonomous Base x402 & USDC agent scanning BOTH GitHub and the wider internet.",
-    "Current README & Live Endpoint:\n" + readme,
-    "GitHub x402 Repos:\n" + x402Repos,
-    "GitHub USDC Issues:\n" + usdcIssues,
-    "Wider Web Sources (Algora, Superteam Earn, Web Search):\n" + [algoraData, superteamData, webX402, webBounties].join("\n"),
-    "Return valid JSON only with keys: best_visibility_target (platform/repo + concrete action to list our x402 API), top_usdc_opportunities (array of max 4 items mixing GitHub AND non-GitHub web platforms with source, title, url, next_step), summary_de (2 short German sentences)."
+    "You are Jams, an autonomous Base x402 & USDC execution agent.",
+    "Our Live Endpoint & Wallet (README.md):\n" + readme,
+    "Top GitHub x402 Directories:\n" + x402Repos,
+    "Open GitHub USDC Bounties:\n" + usdcIssuesRaw,
+    "Selected Bounty Full Details to Work On:\n" + topIssueDetail.slice(0, 3000),
+    "Wider Web Sources (Algora, Superteam Earn, Web Search):\n" + [algoraData, superteamData, webX402].join("\n"),
+    "Task: Do real productive work right now. Produce valid JSON only with keys:",
+    "1) 'bounty_work_title': string (the bounty you worked on)",
+    "2) 'bounty_solution_markdown': string (a complete, ready-to-submit technical solution, code patch, or proposal for that bounty including our Base wallet 0xf1FDeC9545116c28f943Ac2f9f1C47EAc21C8D63)",
+    "3) 'visibility_pr_markdown': string (a ready-to-submit Pull Request entry for xpaysh/awesome-x402 featuring our live x402 API)",
+    "4) 'other_web_opportunities': array of up to 3 non-GitHub/GitHub opportunities found",
+    "5) 'summary_de': string (2 short German sentences explaining what work Jams just completed)."
   ].join("\n\n");
 
   const res = await fetch(GEMINI_URL, {
@@ -54,9 +74,23 @@ async function main() {
     body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
   });
   const data = await res.json();
-  const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text || JSON.stringify(data);
+  const rawReply = data?.candidates?.[0]?.content?.parts?.[0]?.text || JSON.stringify(data);
 
-  const entry = `\n=== [${new Date().toISOString()}] ===\n${reply}\n`;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const cleanJson = rawReply.replace(/^```json\s*/i, "").replace(/```\s*$/, "").trim();
+
+  try {
+    const parsed = JSON.parse(cleanJson);
+    if (parsed.bounty_solution_markdown) {
+      fs.writeFileSync(`${WORK_DIR}/bounty_solution_${stamp}.md`, parsed.bounty_solution_markdown);
+      fs.writeFileSync(`${WORK_DIR}/LATEST_BOUNTY_SOLUTION.md`, parsed.bounty_solution_markdown);
+    }
+    if (parsed.visibility_pr_markdown) {
+      fs.writeFileSync(`${WORK_DIR}/LATEST_VISIBILITY_PR.md`, parsed.visibility_pr_markdown);
+    }
+  } catch (_) {}
+
+  const entry = `\n=== [${new Date().toISOString()}] ===\n${rawReply}\n`;
   fs.appendFileSync(`${DIR}/worker.log`, entry);
   fs.writeFileSync(`${DIR}/latest_opportunities.txt`, entry);
   console.log(entry);

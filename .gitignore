@@ -1,2 +1,7 @@
 .gemini_key
 *.log
+worker.log
+latest_opportunities.txt
+worker.log
+latest_opportunities.txt
+work/
