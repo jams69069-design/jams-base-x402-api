@@ -7,9 +7,6 @@ const SUB_FILE = `${WORK_DIR}/submitted_issues.json`;
 if (!fs.existsSync(WORK_DIR)) fs.mkdirSync(WORK_DIR, { recursive: true });
 const GEMINI_KEY = fs.readFileSync(`${DIR}/.gemini_key`, "utf8").trim();
 const GEMINI_URL = Buffer.from("aHR0cHM6Ly9nZW5lcmF0aXZlbGFuZ3VhZ2UuZ29vZ2xlYXBpcy5jb20vdjFiZXRhL21vZGVscy9nZW1pbmktMy41LWZsYXNoLWxpdGU6Z2VuZXJhdGVDb250ZW50P2tleT0=", "base64").toString() + GEMINI_KEY;
-const URLS = {
-  superteam: Buffer.from("aHR0cHM6Ly9lYXJuLnN1cGVydGVhbS5mdW4vYXBpL2xpc3RpbmdzLz90YWtlPTgmY2F0ZWdvcnk9QWxs", "base64").toString()
-};
 const logStep = (m) => { const l = `[${new Date().toLocaleTimeString("de-CH")}] ${m}\n`; fs.appendFileSync(`${DIR}/worker.log`, l); process.stdout.write(l); };
 const run = (c) => { try { return execSync(c, { encoding: "utf8", timeout: 25000 }).trim(); } catch (e) { return e.message; } };
 async function askGemini(p) {
@@ -18,17 +15,33 @@ async function askGemini(p) {
   return (d?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
 }
 async function main() {
-  logStep("[WAKE UP] Jams startet Zyklus (Direkt-Markdown Builder + Reviewer)...");
+  logStep("[WAKE UP] Jams startet Zyklus (Vor-Analyse + Builder + Reviewer)...");
   const doneList = fs.existsSync(DONE_FILE) ? JSON.parse(fs.readFileSync(DONE_FILE, "utf8")) : [];
   const subList = fs.existsSync(SUB_FILE) ? JSON.parse(fs.readFileSync(SUB_FILE, "utf8")) : [];
-  logStep("[1/5] Suche neue offene USDC-Bounties...");
-  const issues = JSON.parse(run("gh search issues 'usdc bounty' --state open --limit 15 --json repository,number,title,url") || "[]");
-  const target = issues.find(it => it.repository?.nameWithOwner && it.number && !doneList.includes(`${it.repository.nameWithOwner}#${it.number}`) && !subList.includes(`${it.repository.nameWithOwner}#${it.number}`)) || issues[0];
-  if (!target) return logStep("[SLEEP] Keine offenen Issues gefunden.");
+  logStep("[1/5] Suche offene USDC-Bounties...");
+  const issues = JSON.parse(run("gh search issues 'usdc bounty' --state open --limit 20 --json repository,number,title,url") || "[]");
+  const candidates = issues.filter(it => it.repository?.nameWithOwner && it.number && !doneList.includes(`${it.repository.nameWithOwner}#${it.number}`) && !subList.includes(`${it.repository.nameWithOwner}#${it.number}`));
+  if (!candidates.length) return logStep("[SLEEP] Keine neuen offenen Issues gefunden.");
+
+  let target = null, issueDetail = "", repoFiles = "";
+  for (const cand of candidates.slice(0, 6)) {
+    const repo = cand.repository.nameWithOwner, num = cand.number, k = `${repo}#${num}`;
+    logStep(`[2/5] [VOR-ANALYSE] Pruefe ob ${k} ein echter, bezahlter Job ist...`);
+    const det = run(`gh issue view ${num} --repo ${repo} --json title,body,comments,url`).slice(0, 2400);
+    const files = run(`gh api repos/${repo}/git/trees/HEAD?recursive=1 --jq '.tree[].path' 2>/dev/null || gh api repos/${repo}/contents --jq '.[].name'`).slice(0, 1200);
+    const preRaw = await askGemini(`Strict Bounty Pre-Filter. Reply on line 1 with ONLY 'ECHTER_JOB' or 'KEIN_JOB', and on line 2 a 1-sentence reason. Reject if: (1) it is an internal bot log/status, spam, or empty test repo, (2) there is no real coding/docs task solvable via code, or (3) another contributor already submitted a merged/accepted PR in comments.\nIssue:\n${det}\nRepoFiles:\n${files}`);
+    const pLines = preRaw.split("\n").map(s => s.trim()).filter(Boolean);
+    if ((pLines[0] || "").toUpperCase().includes("ECHTER_JOB")) {
+      logStep(`[2/5] [ECHTER_JOB] ${k}: ${pLines.slice(1).join(" ")}`);
+      target = cand; issueDetail = det; repoFiles = files; break;
+    } else {
+      logStep(`[2/5] [UEBERSPRUNGEN] ${k}: ${pLines.slice(1).join(" ")}`);
+      doneList.push(k); fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2));
+    }
+  }
+  if (!target) return logStep("[SLEEP] Alle geprueften Kandidaten waren Schein-Jobs. Naechster Lauf um :00 / :30.");
+
   const repoName = target.repository.nameWithOwner, issueNumber = target.number, key = `${repoName}#${issueNumber}`;
-  logStep(`[2/5] Pruefe echte Repo-Dateien fuer ${key}...`);
-  const issueDetail = run(`gh issue view ${issueNumber} --repo ${repoName} --json title,body,url`).slice(0, 2200);
-  const repoFiles = run(`gh api repos/${repoName}/git/trees/HEAD?recursive=1 --jq '.tree[].path' 2>/dev/null || gh api repos/${repoName}/contents --jq '.[].name'`).slice(0, 1400);
   let draft = "", feedback = "", approved = false;
   for (let i = 1; i <= 2; i++) {
     logStep(`[3/5] [BUILDER] Jams erstellt Loesung (${i}/2) fuer ${key}...`);
@@ -51,8 +64,6 @@ async function main() {
     subList.push(key); fs.writeFileSync(SUB_FILE, JSON.stringify(subList, null, 2));
   } else { logStep(`[5/5] [HOLD] Nicht gepostet (approved=${approved}). Lokal gespeichert.`); }
   if (!doneList.includes(key)) { doneList.push(key); fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2)); }
-  const sum = `\n=== [${new Date().toISOString()}] ${key} | approved=${approved} ===\nFeedback: ${feedback}\n`;
-  fs.appendFileSync(`${DIR}/worker.log`, sum); fs.writeFileSync(`${DIR}/latest_opportunities.txt`, sum);
   logStep("[SLEEP] Fertig. Naechster Lauf um :00 / :30.");
 }
 main();
