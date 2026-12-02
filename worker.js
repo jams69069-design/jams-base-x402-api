@@ -3,6 +3,7 @@ const { execSync } = require("child_process");
 
 const DIR = "/home/jams/jams-revenue";
 const WORK_DIR = `${DIR}/work`;
+const DONE_FILE = `${WORK_DIR}/completed_issues.json`;
 if (!fs.existsSync(WORK_DIR)) fs.mkdirSync(WORK_DIR, { recursive: true });
 
 const GEMINI_KEY = fs.readFileSync(`${DIR}/.gemini_key`, "utf8").trim();
@@ -13,6 +14,12 @@ const URLS = {
   superteam: Buffer.from("aHR0cHM6Ly9lYXJuLnN1cGVydGVhbS5mdW4vYXBpL2xpc3RpbmdzLz90YWtlPTgmY2F0ZWdvcnk9QWxs", "base64").toString(),
   ddg: Buffer.from("aHR0cHM6Ly9saXRlLmR1Y2tkdWNrZ28uY29tL2xpdGUvP3E9", "base64").toString()
 };
+
+function logStep(msg) {
+  const line = `[${new Date().toLocaleTimeString("de-CH")}] ${msg}\n`;
+  fs.appendFileSync(`${DIR}/worker.log`, line);
+  process.stdout.write(line);
+}
 
 function run(cmd) {
   try { return execSync(cmd, { encoding: "utf8", timeout: 25000 }).trim(); }
@@ -31,21 +38,32 @@ async function fetchSnippet(url, label) {
 }
 
 async function main() {
+  logStep("[WAKE UP] Jams startet neuen Zyklus (mit Bounty-Merkliste)...");
   const readme = fs.existsSync(`${DIR}/README.md`) ? fs.readFileSync(`${DIR}/README.md`, "utf8") : "";
-  const x402Repos = run("gh search repos 'x402' --limit 5 --json fullName,description,url");
-  const usdcIssuesRaw = run("gh search issues 'usdc bounty' --state open --limit 5 --json repository,number,title,url");
+  const doneList = fs.existsSync(DONE_FILE) ? JSON.parse(fs.readFileSync(DONE_FILE, "utf8")) : [];
 
-  let topIssueDetail = "No issue details fetched";
+  logStep("[1/4] Scanne GitHub & Web nach neuen USDC-Bounties...");
+  const x402Repos = run("gh search repos 'x402' --limit 5 --json fullName,description,url");
+  const usdcIssuesRaw = run("gh search issues 'usdc bounty' --state open --limit 12 --json repository,number,title,url");
+
+  let topIssueDetail = "No new unworked issue found";
   let repoFiles = "No repo files fetched";
   let mainFileSnippet = "";
+  let selectedKey = "";
 
   try {
     const issues = JSON.parse(usdcIssuesRaw);
     if (Array.isArray(issues) && issues.length > 0) {
-      const target = issues[0];
-      const repoName = target.repository?.nameWithOwner || "";
-      if (repoName && target.number) {
-        topIssueDetail = run(`gh issue view ${target.number} --repo ${repoName} --json title,body,url`);
+      const nextTarget = issues.find(it => {
+        const key = `${it.repository?.nameWithOwner}#${it.number}`;
+        return it.repository?.nameWithOwner && it.number && !doneList.includes(key);
+      }) || issues[0];
+
+      const repoName = nextTarget.repository?.nameWithOwner || "";
+      if (repoName && nextTarget.number) {
+        selectedKey = `${repoName}#${nextTarget.number}`;
+        logStep(`[2/4] Neue Bounty gewaehlt: ${selectedKey} - pruefe echte Repo-Dateien...`);
+        topIssueDetail = run(`gh issue view ${nextTarget.number} --repo ${repoName} --json title,body,url`);
         repoFiles = run(`gh api repos/${repoName}/git/trees/HEAD?recursive=1 --jq '.tree[].path' 2>/dev/null || gh api repos/${repoName}/contents --jq '.[].name'`);
         const firstMain = repoFiles.split("\n").find(f => /^(index\.html|package\.json|README\.md|app\.(js|ts|py)|main\.(js|ts|py))$/i.test(f.trim()));
         if (firstMain) {
@@ -64,13 +82,14 @@ async function main() {
     fetchSnippet(URLS.ddg + encodeURIComponent("x402 registry directory list api"), "Web-x402-Directories")
   ]);
 
+  logStep("[3/4] [THINK] Gemini entwickelt Loesung fuer neue Bounty...");
   const prompt = [
     "You are Jams, an autonomous Base x402 & USDC execution agent.",
-    "STRICT GROUNDING RULE: Only write code matching the ACTUAL files and tech stack shown in 'Target Repository Real File List' below. Never invent external APIs or switch languages (e.g., if the repo is plain HTML/JS, write plain HTML/JS).",
+    "STRICT GROUNDING RULE: Only write code matching the ACTUAL files and tech stack shown in 'Target Repository Real File List' below. Never invent external APIs or switch languages.",
     "Our Live Endpoint & Wallet (README.md):\n" + readme,
     "Top GitHub x402 Directories:\n" + x402Repos,
     "Open GitHub USDC Bounties:\n" + usdcIssuesRaw,
-    "Selected Bounty Full Details:\n" + topIssueDetail.slice(0, 2500),
+    "Selected New Bounty Full Details:\n" + topIssueDetail.slice(0, 2500),
     "Target Repository Real File List:\n" + repoFiles.slice(0, 1500) + mainFileSnippet,
     "Wider Web Sources (Algora, Superteam Earn, Web Search):\n" + [algoraData, superteamData, webX402].join("\n"),
     "Task: Produce valid JSON only with keys:",
@@ -95,18 +114,24 @@ async function main() {
   try {
     const parsed = JSON.parse(cleanJson);
     if (parsed.bounty_solution_markdown) {
-      fs.writeFileSync(`${WORK_DIR}/bounty_solution_${stamp}.md`, parsed.bounty_solution_markdown);
+      const safeName = (selectedKey || stamp).replace(/[^a-zA-Z0-9_-]/g, "_");
+      fs.writeFileSync(`${WORK_DIR}/solution_${safeName}.md`, parsed.bounty_solution_markdown);
       fs.writeFileSync(`${WORK_DIR}/LATEST_BOUNTY_SOLUTION.md`, parsed.bounty_solution_markdown);
+      if (selectedKey && !doneList.includes(selectedKey)) {
+        doneList.push(selectedKey);
+        fs.writeFileSync(DONE_FILE, JSON.stringify(doneList, null, 2));
+      }
     }
     if (parsed.visibility_pr_markdown) {
       fs.writeFileSync(`${WORK_DIR}/LATEST_VISIBILITY_PR.md`, parsed.visibility_pr_markdown);
     }
   } catch (_) {}
 
-  const entry = `\n=== [${new Date().toISOString()}] ===\n${rawReply}\n`;
+  const entry = `\n=== [${new Date().toISOString()}] (${selectedKey || "general"}) ===\n${rawReply}\n`;
   fs.appendFileSync(`${DIR}/worker.log`, entry);
   fs.writeFileSync(`${DIR}/latest_opportunities.txt`, entry);
   console.log(entry);
+  logStep(`[4/4] [SLEEP] Fertig (${selectedKey} gespeichert). Naechster Lauf um :00 / :30.`);
 }
 
 main();
