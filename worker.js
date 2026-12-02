@@ -39,7 +39,7 @@ async function main() {
   for (let i = 1; i <= 2; i++) {
     logStep(`[3/5] [BUILDER] Jams erstellt Loesung (${i}/2) fuer ${key}...`);
     try {
-      const b = JSON.parse(await askGemini(`You are Jams, Base x402 & USDC agent. Write a grounded solution matching ONLY real files in RepoFiles. Never invent APIs or wrong languages. Include wallet 0xf1FDeC9545116c28f943Ac2f9f1C47EAc21C8D63.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\n${feedback ? "FIX THIS REJECTION FEEDBACK:\n" + feedback : ""}\nJSON only: {"solution_markdown":"..."}`));
+      const b = JSON.parse(await askGemini(`You are Jams, Base x402 & USDC agent. Write a grounded solution matching ONLY real files in RepoFiles. Never invent APIs or wrong languages. Do NOT include any crypto wallet addresses, payment links, or self-promotion in the comment; focus 100% on clean technical code and fixes.\nIssue:\n${issueDetail}\nRepoFiles:\n${repoFiles}\n${feedback ? "FIX THIS REJECTION FEEDBACK:\n" + feedback : ""}\nJSON only: {"solution_markdown":"..."}`));
       draft = b.solution_markdown || "";
     } catch (_) {}
     if (!draft) break;
